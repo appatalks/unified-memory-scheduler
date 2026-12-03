@@ -138,3 +138,4 @@ htmlcov/
 !/benchmarks/results/deepseek-v41-live-cache-v1-summary.json
 !/benchmarks/results/deepseek-v41-live-cache-final-summary.json
 !/benchmarks/results/decode-worker-sweep-summary.json
+!/benchmarks/results/ergo-1t-mxfp4-summary.json

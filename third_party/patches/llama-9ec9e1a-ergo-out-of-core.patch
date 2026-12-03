@@ -1,0 +1,68 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index ca75d58..3afd116 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -7,6 +7,9 @@
+ #include "llama.h"
+ 
+ #include <algorithm>
++#if defined(__linux__)
++#include <unistd.h>
++#endif
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
+@@ -1593,6 +1596,23 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+     if (use_mmap || lazy.any()) {
+         mappings.reserve(files.size());
+         mmaps_used.reserve(files.size());
++        // out-of-core models: populating every mapping reads the whole model and evicts what was just read,
++        // so only populate leading files while they fit in half of physical memory
++        size_t prefetch_budget = SIZE_MAX;
++#if defined(__linux__)
++        {
++            size_t total = 0;
++            for (const auto & f : files) {
++                total += f->size();
++            }
++            const size_t ram = (size_t) sysconf(_SC_PHYS_PAGES) * (size_t) sysconf(_SC_PAGESIZE);
++            if (ram > 0 && total > ram) {
++                prefetch_budget = ram / 2;
++                LLAMA_LOG_INFO("%s: model files (%.1f GiB) exceed physical memory (%.1f GiB); prefetching leading files up to %.1f GiB\n",
++                        __func__, total / 1073741824.0, ram / 1073741824.0, prefetch_budget / 1073741824.0);
++            }
++        }
++#endif
+         for (uint32_t idx = 0; idx < files.size(); idx++) {
+             const auto & file = files[idx];
+ 
+@@ -1607,7 +1627,15 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
+                 }
+             }
+ 
+-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
++            size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
++            if (prefetch_size && prefetch_budget != SIZE_MAX) {
++                if (file->size() <= prefetch_budget) {
++                    prefetch_budget -= file->size();
++                } else {
++                    prefetch_size = 0;
++                    prefetch_budget = 0;
++                }
++            }
+ 
+             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                     lazy.for_file(idx));
+diff --git a/src/models/ergo.cpp b/src/models/ergo.cpp
+index 98fd501..2fe36b3 100644
+--- a/src/models/ergo.cpp
++++ b/src/models/ergo.cpp
+@@ -96,6 +96,8 @@ llama_model_ergo::graph::graph(const llm_graph_params & params) : llm_graph_cont
+     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
+ 
+     for (int il = 0; il < n_layer; ++il) {
++        res->t_layer_inp[il] = inpL;
++
+         const auto & layer = model.layers[il];
+ 
+         ggml_tensor * inpSA = inpL;
