@@ -24,6 +24,22 @@ Unless a row states otherwise, measurements use three repetitions, a 512-token
 prompt, a 32-token generation, and a 1,024 MiB auto-fit margin at a 4,096-token
 fit context.
 
+## Amazon Ergo 1.1T: Out-of-Core Inference
+
+The [Ergo study](../docs/research/ergo-1t-mxfp4.md) runs the official
+626 GB MXFP4 checkpoint converted to GGUF with a standalone CUDA llama.cpp
+research build. For [five requests of 128 generated tokens each](results/ergo-1t-mxfp4-summary.json),
+original-precision weights averaged **0.392 tok/s decode** and 0.598
+tok/s prefill. A lossy Q8-dense experiment averaged 0.590 and 0.697 tok/s,
+respectively, with 85.8% top-1 agreement in a separate bounded check.
+
+In the single-prompt follow-up, sequential read-ahead improved prefill but
+not decode consistently. The best 60 GB direct-I/O arm reached 0.423 tok/s
+against its 0.404 mmap control, but took longer overall. The 85 GB arm
+was stopped during prefill. The study also records negative speculation,
+prefetch and thread-count results. No Synapse integration or default change
+was qualified.
+
 ## Decode Workers: Lower CPU Use, No Broad Speedup
 
 The [November 18 worker sweep](results/decode-worker-sweep-summary.json) uses
