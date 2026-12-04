@@ -4,10 +4,19 @@ import tempfile
 
 import numpy as np
 
-from compare_backend_logits import compare, read_capture
+from compare_backend_logits import compare, read_capture, verify_activation
 
 
 class CompareBackendLogitsTests(unittest.TestCase):
+    def test_partial_cache_coverage_is_not_a_matched_gpu_control(self):
+        complete = ("load_tensors: offloaded 41/41 layers to GPU\n"
+                    "load_tensors: CUDA0 model buffer size = 2581.46 MiB\n"
+                    "impl: CUDA0 MoE cache size = 971.78 MiB\n")
+        verify_activation(complete, 41, 1024)
+        with self.assertRaisesRegex(RuntimeError, "incomplete layer coverage"):
+            verify_activation(complete + "impl: MoE cache budget is too small for 1 layers, they are not cached\n",
+                              41, 1024)
+
     def test_long_capture_retains_all_positions_and_rejects_truncation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "capture.bin"

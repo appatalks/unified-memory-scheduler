@@ -20,6 +20,12 @@ measures Qwen4 Q4 at 73.30 vs 112.71 tok/s in alternating 16K/512-token
 text runs. Qwen4 cache-capacity checks match 640 full-vocabulary positions,
 but CPU/GPU and other-family numerical failures still block broad promotion.
 
+The [family-readiness follow-up](qwen4/family-readiness.md) diagnoses partial
+cache coverage and prefill-path confounds, adds corrected cross-family
+controls, measures native BF16 at 18.80 vs 15.27 tok/s, and records the
+official FP8 block-scale conversion blocker. It does not declare the family
+ready for an unmodified new installation.
+
 The [Clover block-diffusion study](../docs/research/clover-diffusion.md)
 records asset identities, an upstream load failure, preliminary prototype
 measurements, self-speculative crashes, a default-off router-transfer

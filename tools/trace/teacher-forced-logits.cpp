@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -27,8 +28,8 @@ struct CloseFile {
 };
 
 int main(int argc, char ** argv) {
-    if (argc != 6 && argc != 8 && argc != 11) {
-        std::fprintf(stderr, "Usage: %s MODEL BACKEND_DIRECTORY OUTPUT GPU_LAYERS auto|off [CACHE_MIB CPU_EXPERTS [PROMPT_FILE TOKEN_COUNT PREFILL]]\n", argv[0]);
+    if (argc != 6 && argc != 8 && argc != 11 && argc != 12) {
+        std::fprintf(stderr, "Usage: %s MODEL BACKEND_DIRECTORY OUTPUT GPU_LAYERS auto|off [CACHE_MIB CPU_EXPERTS [PROMPT_FILE TOKEN_COUNT PREFILL [token-ids]]]\n", argv[0]);
         return 2;
     }
     try {
@@ -92,7 +93,7 @@ int main(int argc, char ** argv) {
                              "improve the performance of a computer system.";
         int count = 16;
         int prefill = 1;
-        if (argc == 11) {
+        if (argc >= 11) {
             std::ifstream input(argv[8], std::ios::binary);
             require(input.good(), "cannot read prompt file");
             prompt.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
@@ -105,11 +106,24 @@ int main(int argc, char ** argv) {
                     requested_prefill < count, "invalid prefill count");
             prefill = static_cast<int>(requested_prefill);
         }
-        const int total = -llama_tokenize(vocabulary, prompt.c_str(), prompt.size(), nullptr, 0, true, true);
-        require(total >= count && vocab_size > 0, "unexpected tokenizer output");
-        std::vector<llama_token> tokens(total);
-        require(llama_tokenize(vocabulary, prompt.c_str(), prompt.size(), tokens.data(), total, true, true) == total,
-                "tokenization failed");
+        std::vector<llama_token> tokens;
+        if (argc == 12) {
+            require(std::strcmp(argv[11], "token-ids") == 0, "invalid explicit token mode");
+            std::istringstream input(prompt);
+            int64_t token;
+            while (input >> token) {
+                require(token >= 0 && token < vocab_size, "explicit token outside vocabulary");
+                tokens.push_back(static_cast<llama_token>(token));
+            }
+            require(input.eof(), "invalid explicit token input");
+        } else {
+            const int total = -llama_tokenize(vocabulary, prompt.c_str(), prompt.size(), nullptr, 0, true, true);
+            require(total >= count && vocab_size > 0, "unexpected tokenizer output");
+            tokens.resize(total);
+            require(llama_tokenize(vocabulary, prompt.c_str(), prompt.size(), tokens.data(), total, true, true) == total,
+                    "tokenization failed");
+        }
+        require(tokens.size() >= static_cast<size_t>(count), "not enough input tokens");
         std::unique_ptr<FILE, CloseFile> output(std::fopen(argv[3], "wbx"));
         require(output != nullptr, "cannot create logits output");
         const int32_t header[] = {count, vocab_size};
