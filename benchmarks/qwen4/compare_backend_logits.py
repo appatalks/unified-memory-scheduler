@@ -1,0 +1,146 @@
+"""Compare matched CPU full-vocabulary logits from two local llama.cpp builds."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+import numpy as np
+
+from save_json import save
+
+
+def read_capture(path):
+    with path.open("rb") as source:
+        header = np.fromfile(source, dtype="<i4", count=2)
+        if len(header) != 2 or not (1 <= header[0] <= 128 and 1 <= header[1] <= 2_000_000):
+            raise ValueError("Invalid logit capture header.")
+        count, vocabulary = map(int, header)
+        tokens = np.fromfile(source, dtype="<i4", count=count)
+        logits = np.fromfile(source, dtype="<f4", count=count * vocabulary)
+        if (len(tokens) != count or len(logits) != count * vocabulary or source.read(1) or
+                not np.isfinite(logits).all()):
+            raise ValueError("Incomplete or nonfinite logit capture.")
+    return tokens, logits.reshape(count, vocabulary)
+
+
+def compare(reference, candidate):
+    reference_tokens, reference_rows = reference
+    candidate_tokens, candidate_rows = candidate
+    if reference_rows.shape != candidate_rows.shape or not np.array_equal(reference_tokens, candidate_tokens):
+        raise ValueError("Tokenization or vocabulary differs; logits are not aligned.")
+    results = []
+    for position, (left, right) in enumerate(zip(reference_rows, candidate_rows)):
+        a = left.astype(np.float64)
+        b = right.astype(np.float64)
+        difference = b - a
+        max_abs = float(np.max(np.abs(difference)))
+        relative = float(np.linalg.norm(difference) / max(np.linalg.norm(a), 1e-30))
+        top_equal = int(np.argmax(a)) == int(np.argmax(b))
+        results.append({"position": position, "max_absolute": max_abs, "relative_l2": relative,
+                        "top_equal": top_equal, "passes": max_abs <= 0.01 and relative <= 0.001 and top_equal})
+    return results
+
+
+def capture(probe, backend, model, output, log, gpu_layers, flash_attention):
+    with tempfile.TemporaryDirectory(prefix="synapse-logits-") as directory, log.open("x") as stream:
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(("LLAMA_", "GGML_", "VRAMBRIDGE_", "STRATA_", "LD_"))}
+        env.update({"HOME": directory, "XDG_CONFIG_HOME": directory, "XDG_CACHE_HOME": directory,
+                    "CUDA_VISIBLE_DEVICES": "0" if gpu_layers else ""})
+        process = subprocess.Popen([str(probe), str(model), str(backend), str(output), str(gpu_layers), flash_attention],
+                                   stdout=stream, stderr=subprocess.STDOUT, env=env)
+        baseline = None
+        deadline = time.monotonic() + 900
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Logit probe exceeded the 15-minute limit.")
+                try:
+                    status = Path(f"/proc/{process.pid}/status").read_text()
+                    if "VmSize:" not in status:
+                        time.sleep(0.5)
+                        continue
+                    swap = next(int(line.split()[1]) * 1024 for line in status.splitlines()
+                                if line.startswith("VmSwap:"))
+                    memory = Path("/proc/meminfo").read_text()
+                    available = next(int(line.split()[1]) * 1024 for line in memory.splitlines()
+                                     if line.startswith("MemAvailable:"))
+                except (OSError, StopIteration, ValueError):
+                    if process.poll() is not None:
+                        break
+                    raise RuntimeError("Cannot monitor the owned logit probe's memory.")
+                if baseline is None:
+                    baseline = swap
+                if available < 4 * 1024**3 or swap > baseline + 512 * 1024**2:
+                    raise RuntimeError("Logit probe exceeded the RAM or swap safety guard.")
+                time.sleep(0.5)
+            if process.returncode:
+                raise RuntimeError(f"Logit probe exited with code {process.returncode}; see {log}.")
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    if gpu_layers:
+        text = log.read_text(encoding="utf-8", errors="replace")
+        allocation = re.search(r"CUDA0 model buffer size\s*=\s*([0-9.]+)\s*MiB", text)
+        if (f"offloaded {gpu_layers}/" not in text or allocation is None or float(allocation[1]) <= 0):
+            raise RuntimeError(f"Backend did not confirm {gpu_layers} GPU layers and allocation; see {log}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("model", "reference-probe", "candidate-probe", "reference-backend", "candidate-backend", "output"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--reference-gpu-layers", type=int, default=0)
+    parser.add_argument("--candidate-gpu-layers", type=int, default=0)
+    parser.add_argument("--flash-attention", choices=("auto", "off"), default="auto")
+    args = parser.parse_args()
+    if not all(0 <= value <= 256 for value in (args.reference_gpu_layers, args.candidate_gpu_layers)):
+        parser.error("GPU layers must be between 0 and 256.")
+    if args.output.exists():
+        parser.error("Output directory already exists.")
+    args.output.mkdir(parents=True, mode=0o700)
+    report_path = args.output / "comparison.json"
+    report = {"status": "running", "model": str(args.model), "positions": 16,
+              "settings": {"reference_gpu_layers": args.reference_gpu_layers,
+                           "candidate_gpu_layers": args.candidate_gpu_layers,
+                           "context": 2048, "kv": "f16", "threads": 8, "batch_threads": 16,
+                           "flash_attention": args.flash_attention},
+              "threshold": {"max_absolute": 0.01, "relative_l2": 0.001, "top_token_equal": True},
+              "scope": "One teacher-forced prompt and fixed placements; not general quality qualification."}
+    save(report_path, report)
+    try:
+        for label, probe, backend in (("reference", args.reference_probe, args.reference_backend),
+                                      ("candidate", args.candidate_probe, args.candidate_backend)):
+            capture(probe.resolve(strict=True), backend.resolve(strict=True), args.model.resolve(strict=True),
+                    args.output / f"{label}.bin", args.output / f"{label}.log",
+                    args.candidate_gpu_layers if label == "candidate" else args.reference_gpu_layers,
+                    args.flash_attention)
+            print(f"{label} capture completed", flush=True)
+        rows = compare(read_capture(args.output / "reference.bin"), read_capture(args.output / "candidate.bin"))
+        report["rows"] = rows
+        report["status"] = "passed" if all(row["passes"] for row in rows) else "failed"
+        print(f"Logit comparison: {report['status']}; {sum(row['passes'] for row in rows)}/{len(rows)} positions pass.",
+              flush=True)
+    except (OSError, ValueError, RuntimeError) as error:
+        report["status"] = "error"
+        report["error"] = f"{type(error).__name__}: {error}"
+        raise
+    finally:
+        save(report_path, report)
+    if report["status"] != "passed":
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
