@@ -10,6 +10,11 @@ path drafted tokens and was faster on one 128-token prompt, but its output
 diverged from target-only; FP8 MTP was not tested. Neither result qualifies
 MTP or a production Synapse engine.
 
+The [isolated Synapse Qwen4 screen](qwen4/synapse-screen.md) tests the
+current Q4 bundle, projector and Auto Tune, and records numerical differences
+across backend versions and Qwen4 placements. These narrow checks do not
+qualify the candidate as a production backend.
+
 The [Clover block-diffusion study](../docs/research/clover-diffusion.md)
 records asset identities, an upstream load failure, preliminary prototype
 measurements, self-speculative crashes, a default-off router-transfer
