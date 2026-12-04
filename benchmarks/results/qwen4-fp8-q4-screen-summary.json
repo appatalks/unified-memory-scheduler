@@ -1,0 +1,167 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-04",
+  "study": "Qwen4-35B-A3B official FP8 and upstream Q4_K_M text, vision and MTP screen",
+  "status": "fp8_text_and_vision_passed_fp8_mtp_untested_q4_standard_passed_q4_mtp_diverged",
+  "host": {
+    "cpu": "AMD Ryzen 9 9950X",
+    "ram_gib": 123.48,
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "gpu_memory_gib_approx": 16,
+    "model_storage": "local SATA SSD, ext4",
+    "wd_nvme_test_access": false,
+    "dirty_samsung_ntfs_access": false
+  },
+  "fp8": {
+    "repository": "Qwen/Qwen4-35B-A3B-FP8",
+    "revision": "4d35041fcd017a5608bd83bb65388757919d029c",
+    "asset_files_verified": 55,
+    "asset_total_bytes": 60201793333,
+    "transformers_commit": "e5f7ee364564d7ab48ae13507bbbb7bd4326fbda",
+    "kernel_repository": "kernels-community/finegrained-fp8",
+    "kernel_revision": "d46ff509c2cad46f4390ca41fe9d7dcbb1559d92",
+    "execution": {
+      "expert_layers_staged_to_cuda": 40,
+      "expert_weights_dtype": "float8_e4m3fn",
+      "ple_table_dtype": "float8_e4m3fn",
+      "whole_model_dequantization": false,
+      "weight_placement": "CPU-resident FP8 expert tensors explicitly copied to CUDA for each layer forward, then original CPU parameters restored.",
+      "activation_quantization": "The pinned fine-grained FP8 CUDA kernel dynamically quantizes activations.",
+      "qualification": "Unoptimized compatibility probe, not an optimized throughput result or Synapse backend."
+    },
+    "text_arithmetic": {
+      "prompt": "What is 17 times 23? Reply with only the integer.",
+      "reasoning_effort": "off",
+      "answer": "391",
+      "passed": true,
+      "generated_tokens_including_stop": 4,
+      "first_token_seconds": 26.952060877999884,
+      "elapsed_seconds": 35.143572178999875,
+      "decode_tokens_per_second": 0.36623278535107073,
+      "staged_expert_layer_calls": 160,
+      "transferred_fp8_expert_bytes": 128880476160
+    },
+    "vision_solid_red": {
+      "input": "Synthetic 224 x 224 solid red RGB image; ask for dominant color.",
+      "answer": "red",
+      "passed": true,
+      "image_grid_thw": [1, 16, 16],
+      "generated_tokens_including_stop": 2,
+      "first_token_seconds": 20.74444291399982,
+      "elapsed_seconds": 23.48043084699998,
+      "decode_tokens_per_second": 0.3654986880382346,
+      "staged_expert_layer_calls": 80,
+      "transferred_fp8_expert_bytes": 64440238080
+    },
+    "peak_process_rss_bytes": 101823459328,
+    "peak_process_swap_bytes": 0,
+    "peak_cuda_allocated_bytes": 1083014656,
+    "mtp": {
+      "status": "not_tested",
+      "reason": "The pinned Transformers model ignores the checkpoint's MTP tensors and does not implement MTP decoding."
+    },
+    "limitations": [
+      "The short outputs contain only four and two tokens, including stop. Their decode rates are not stable throughput benchmarks.",
+      "The explicit whole-layer GPU staging is inefficient and cannot be compared directly to the Q4 llama.cpp result.",
+      "The text and vision checks are narrow smoke tests, not BF16 parity or general answer-quality qualification."
+    ]
+  },
+  "q4": {
+    "repository": "ggml-org/Qwen4-35B-A3B-GGUF",
+    "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95",
+    "assets": [
+      {
+        "file": "Qwen4-35B-A3B-Q4_K_M.gguf",
+        "bytes": 36007915136,
+        "sha256": "064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea"
+      },
+      {
+        "file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+        "bytes": 902822368,
+        "sha256": "1beaf1fe78ba5a6adfbcf3dd58e40997562f015bb1c126253d55fd11f4d186ab"
+      },
+      {
+        "file": "mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+        "bytes": 1288913120,
+        "sha256": "f77f351497d0f9143b8164a20170468715b77265370f75b5bc06e08c78e54330"
+      }
+    ],
+    "backend": {
+      "name": "llama.cpp",
+      "build": "b12969",
+      "commit": "74e7f44650e264c311e777cd894e24f9847dc050",
+      "cuda_release_archive_sha256": "f99de6cc7da105eb0d2fecdde6d203f9f9a5aa8304fdeb2e2e08d7e4b290edc6"
+    },
+    "settings": {
+      "gpu_layers": 10,
+      "context": 4096,
+      "threads": 8,
+      "batch_threads": 16,
+      "slots": 1,
+      "k_cache": "f16",
+      "v_cache": "f16",
+      "mtp_draft_max": 3,
+      "temperature": 0,
+      "seed": 1,
+      "cache_prompt": false,
+      "reasoning_effort": "off"
+    },
+    "smoke_checks": {
+      "arithmetic": {
+        "target_only_answer": "391",
+        "mtp_answer": "391",
+        "mtp_drafted": 6,
+        "mtp_accepted": 1
+      },
+      "vision_solid_red": {
+        "target_only_answer": "red",
+        "mtp_answer": "red",
+        "mtp_drafted": 3,
+        "mtp_accepted": 0
+      },
+      "vision_projector_marker": true,
+      "mtp_context_marker": true
+    },
+    "text_screen": {
+      "prompt": "Explain CPU caches in detail: locality, cache lines, associativity, coherence, misses, write policies, prefetching, and their impact on performance. Write at least 500 words.",
+      "prompt_tokens": 63,
+      "generated_tokens_per_request": 128,
+      "repetitions_per_arm": 3,
+      "order": "Three target-only requests followed by three MTP requests, each on one fresh server per arm.",
+      "target_only_decode_tokens_per_second": [19.061026804006115, 19.317346277273582, 20.109923693132068],
+      "mtp_decode_tokens_per_second": [24.100377502999734, 24.813764879222415, 24.85767513015048],
+      "target_only_elapsed_seconds": [7.578912243999639, 7.479800207999688, 7.18311183600008],
+      "mtp_elapsed_seconds": [6.171113084999888, 6.0063676059999125, 5.9598429369998485],
+      "target_only_median_decode_tokens_per_second": 19.317346277273582,
+      "mtp_median_decode_tokens_per_second": 24.813764879222415,
+      "target_only_median_elapsed_seconds": 7.479800207999688,
+      "mtp_median_elapsed_seconds": 6.0063676059999125,
+      "median_decode_delta_percent": 28.45327988148789,
+      "median_wall_time_change_percent": -19.698822976901585,
+      "mtp_drafted_per_request": 182,
+      "mtp_accepted_per_request": 66,
+      "mtp_chat_output_matches_target_only": [false, false, false],
+      "qualification": "MTP output differs from target-only output; throughput is not a qualified accuracy-preserving improvement."
+    },
+    "native_token_control": {
+      "generated_tokens": 128,
+      "target_only_matches_mtp": false,
+      "first_differing_index_zero_based": 107,
+      "mtp_drafted": 180,
+      "mtp_accepted": 66,
+      "scope": "One separate native /completion request per arm; raw token-ID comparison, not a full-vocabulary logit check."
+    },
+    "limitations": [
+      "The text and image answers are two narrow checks per arm, not general intelligence or vision qualification.",
+      "The 128-token throughput screen uses one prompt, fixed control-then-MTP order and no bracketed controls.",
+      "The differing outputs do not establish the cause of divergence or which output is more accurate.",
+      "No full-vocabulary, near-capacity, long-context, multi-user, video or platform portability qualification."
+    ]
+  },
+  "cross_format_limitations": [
+    "FP8 and Q4 use different backends, workload lengths and placement strategies; their reported rates are not an apples-to-apples comparison.",
+    "Neither these models nor Q4 MTP are qualified as Synapse production behavior by these screens.",
+    "No lossy speed shortcut was introduced beyond the selected published checkpoint quantizations."
+  ],
+  "private_evidence": "Detailed local logs and generated text are not published; this summary retains benchmark values and negative findings."
+}
