@@ -24,6 +24,22 @@ Unless a row states otherwise, measurements use three repetitions, a 512-token
 prompt, a 32-token generation, and a 1,024 MiB auto-fit margin at a 4,096-token
 fit context.
 
+## Qwen4 FP8 and Q4: Text, Vision and MTP Screen
+
+The [research study](../docs/research/qwen4-fp8-q4-screen.md) and
+[sanitized evidence](results/qwen4-fp8-q4-screen-summary.json) record one
+arithmetic and one synthetic solid-color image smoke for each selected
+format. FP8 used an unoptimized Transformers GPU-staging prototype; its MTP
+head was not executed. Q4 used upstream llama.cpp b12969 with the vision
+projector, 4K/F16 KV, 10 GPU layers and 8/16 threads.
+
+One 63-token prompt with three 128-output requests per arm measured Q4
+target-only at **19.32 tok/s** and MTP at **24.81 tok/s** median decode.
+MTP drafted, but every longer MTP chat output differed from target-only;
+a separate raw-token check first differed at index 107. These are bounded,
+fixed-order screens, not an accuracy-qualified MTP speedup or a Synapse
+compatibility claim. FP8 and Q4 rates are not cross-format comparisons.
+
 ## Amazon Ergo 1.1T: Out-of-Core Inference
 
 The [Ergo study](../docs/research/ergo-1t-mxfp4.md) runs the official

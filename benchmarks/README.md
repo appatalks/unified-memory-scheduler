@@ -4,6 +4,12 @@ Schemas are versioned under `schema/`. Generated hardware and llama.cpp results 
 
 Tests never download models. Benchmark commands require paths to local GGUF files.
 
+The [Qwen4 FP8 and Q4 screen](../docs/research/qwen4-fp8-q4-screen.md)
+records narrow text and image checks on both formats. The isolated Q4 MTP
+path drafted tokens and was faster on one 128-token prompt, but its output
+diverged from target-only; FP8 MTP was not tested. Neither result qualifies
+MTP or a production Synapse engine.
+
 The [Clover block-diffusion study](../docs/research/clover-diffusion.md)
 records asset identities, an upstream load failure, preliminary prototype
 measurements, self-speculative crashes, a default-off router-transfer
