@@ -15,6 +15,11 @@ current Q4 bundle, projector and Auto Tune, and records numerical differences
 across backend versions and Qwen4 placements. These narrow checks do not
 qualify the candidate as a production backend.
 
+The [installed Synapse follow-up](qwen4/installed-synapse-qualification.md)
+measures Qwen4 Q4 at 73.30 vs 112.71 tok/s in alternating 16K/512-token
+text runs. Qwen4 cache-capacity checks match 640 full-vocabulary positions,
+but CPU/GPU and other-family numerical failures still block broad promotion.
+
 The [Clover block-diffusion study](../docs/research/clover-diffusion.md)
 records asset identities, an upstream load failure, preliminary prototype
 measurements, self-speculative crashes, a default-off router-transfer

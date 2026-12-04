@@ -31,7 +31,15 @@ def main():
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--allow-supported-engines", action="store_true")
     parser.add_argument("--reasoning-effort", choices=("off", "low"), default="off")
+    parser.add_argument("--expert-cache-mib", type=int, default=0)
+    parser.add_argument("--context", type=int, default=4096)
+    parser.add_argument("--generation-tokens", type=int, default=128)
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--quality-suite", action="store_true")
     args = parser.parse_args()
+    if (not 0 <= args.expert_cache_mib <= 65536 or not 512 <= args.context <= 262144 or
+            not 32 <= args.generation_tokens <= 2048 or not 1 <= args.repetitions <= 10):
+        parser.error("Cache, context, generation length or repetitions are outside the bounded test limits.")
     if args.output.exists():
         parser.error("Refusing to overwrite an existing report.")
     synapse = args.synapse.resolve(strict=True)
@@ -41,12 +49,13 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     report = {
         "status": "running", "synapse": str(synapse), "backend": str(backend),
-        "model": str(model), "cases": [], "guard": {}, "context": 4096,
+        "model": str(model), "cases": [], "guard": {}, "context": args.context,
+        "expert_cache_mib": args.expert_cache_mib, "generation_tokens": args.generation_tokens,
         "reasoning_effort": args.reasoning_effort,
         "projector": str(projector) if projector else None,
         "limitations": [
             "One synthetic arithmetic question and one generation prompt are not general quality qualification.",
-            "Three repeated requests in one fixed order are a throughput screen, not a sustained benchmark.",
+            "Fixed prompts and bounded repetitions are a throughput screen, not a sustained benchmark.",
             "No speculative decoding, hybrid profile or Strata pack is enabled.",
         ],
     }
@@ -113,7 +122,7 @@ def main():
             for repetition in range(repetitions):
                 payload = {
                     "model": model.name, "messages": [{"role": "user", "content": content}],
-                    "temperature": 0, "seed": 1, "max_tokens": 256 if expected else 128,
+                    "temperature": 0, "seed": 1, "max_tokens": 256 if expected else args.generation_tokens,
                     "reasoning_effort": args.reasoning_effort, "stream": False, "cache_prompt": False,
                 }
                 started = time.monotonic()
@@ -125,7 +134,7 @@ def main():
                     timings = output.get("timings", {})
                     usage = output["usage"]
                     passed = (text.strip().lower().strip(".! ") == expected if expected else
-                              usage["completion_tokens"] == 128 and bool(text or reasoning) and
+                              usage["completion_tokens"] == args.generation_tokens and bool(text or reasoning) and
                               isinstance(timings.get("predicted_per_second"), (int, float)) and
                               timings["predicted_per_second"] > 0)
                     case = {"name": name, "repetition": repetition + 1, "passed": passed,
@@ -140,9 +149,9 @@ def main():
 
         try:
             request("/api/v1/model/load", {
-                "model": str(model), "execution_mode": "auto", "context": 4096,
+                "model": str(model), "execution_mode": "auto", "context": args.context,
                 "placement": "auto", "cpu_threads": 8, "batch_threads": 16,
-                "fit_target_mib": 1024, "kv_cache_type": "f16", "expert_cache_mib": 0,
+                "fit_target_mib": 1024, "kv_cache_type": "f16", "expert_cache_mib": args.expert_cache_mib,
                 "mmproj": str(projector) if projector else None,
             })
             deadline = time.monotonic() + 600
@@ -159,9 +168,21 @@ def main():
                 raise RuntimeError("Synapse selected an unexpected backend or execution profile.")
             if projector and not status["mmproj_verified"]:
                 raise RuntimeError("Synapse did not verify projector activation.")
+            if args.expert_cache_mib and not status["native_cache_verified"]:
+                raise RuntimeError("Synapse did not verify native expert-cache activation.")
             report["loaded_status"] = status
             save(args.output, report)
             chat("text_arithmetic", "What is 17 times 23? Reply with only the integer.", "391")
+            if args.quality_suite:
+                for name, question, answer in (
+                    ("text_subtraction", "What is 1000 minus 487? Reply with only the integer.", "513"),
+                    ("text_sort", "Sort these integers in ascending order: 11, -2, 4, 0. "
+                     "Reply with only comma-separated integers without spaces.", "-2,0,4,11"),
+                    ("text_reasoning", "All cedars are trees. No trees are stones. "
+                     "Can a cedar be a stone? Reply with only yes or no.", "no"),
+                    ("text_code", "In Python, what is len(set([1, 2, 2, 3]))? Reply with only the integer.", "3"),
+                ):
+                    chat(name, question, answer)
             if args.vision:
                 image = Image.new("RGB", (224, 224), color=(255, 0, 0))
                 encoded = io.BytesIO()
@@ -172,17 +193,26 @@ def main():
                     {"type": "text", "text": "What is the dominant color of this image? Answer with one word."},
                 ], "red")
             if not args.skip_speed:
-                chat("text_128_token_screen",
+                chat("text_generation_screen",
                      "Explain CPU caches in detail: locality, cache lines, associativity, coherence, misses, "
                      "write policies, prefetching, and their impact on performance. Write at least 500 words.",
-                     repetitions=3)
+                     repetitions=args.repetitions)
+                if args.quality_suite:
+                    chat("text_generation_queues",
+                         "Write a detailed technical guide of at least 1000 words about implementing a bounded "
+                         "work queue with cancellation, backpressure, fairness, and safe shutdown.",
+                         repetitions=args.repetitions)
+                    chat("text_generation_databases",
+                         "Write a detailed technical guide of at least 1000 words about database transactions, "
+                         "isolation levels, indexes, query planning, and crash recovery.",
+                         repetitions=args.repetitions)
             rates = [case["timings"]["predicted_per_second"] for case in report["cases"]
-                     if case["name"] == "text_128_token_screen" and case["passed"]]
-            if len(rates) == 3:
+                     if case["name"].startswith("text_generation") and case["passed"]]
+            if rates and len(rates) == args.repetitions * (3 if args.quality_suite else 1):
                 report["median_decode_tokens_per_second"] = statistics.median(rates)
             report["status"] = "passed" if all(case["passed"] for case in report["cases"]) else "failed"
             if args.tune:
-                options = {"model": str(model), "confirm": True, "context": 4096,
+                options = {"model": str(model), "confirm": True, "context": args.context,
                            "mmproj": str(projector) if projector else None}
                 if not args.allow_supported_engines:
                     options["include_hybrid"] = False

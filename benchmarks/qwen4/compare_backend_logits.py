@@ -18,7 +18,7 @@ from save_json import save
 def read_capture(path):
     with path.open("rb") as source:
         header = np.fromfile(source, dtype="<i4", count=2)
-        if len(header) != 2 or not (1 <= header[0] <= 128 and 1 <= header[1] <= 2_000_000):
+        if len(header) != 2 or not (1 <= header[0] <= 512 and 1 <= header[1] <= 2_000_000):
             raise ValueError("Invalid logit capture header.")
         count, vocabulary = map(int, header)
         tokens = np.fromfile(source, dtype="<i4", count=count)
@@ -47,13 +47,19 @@ def compare(reference, candidate):
     return results
 
 
-def capture(probe, backend, model, output, log, gpu_layers, flash_attention):
+def capture(probe, backend, model, output, log, gpu_layers, flash_attention, cache_mib=0, cpu_experts=False,
+            prompt=None, tokens=16, prefill=1):
     with tempfile.TemporaryDirectory(prefix="synapse-logits-") as directory, log.open("x") as stream:
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("LLAMA_", "GGML_", "VRAMBRIDGE_", "STRATA_", "LD_"))}
         env.update({"HOME": directory, "XDG_CONFIG_HOME": directory, "XDG_CACHE_HOME": directory,
                     "CUDA_VISIBLE_DEVICES": "0" if gpu_layers else ""})
-        process = subprocess.Popen([str(probe), str(model), str(backend), str(output), str(gpu_layers), flash_attention],
+        command = [str(probe), str(model), str(backend), str(output), str(gpu_layers), flash_attention]
+        if cache_mib or cpu_experts or prompt is not None:
+            command += [str(cache_mib), "1" if cpu_experts else "0"]
+        if prompt is not None:
+            command += [str(prompt), str(tokens), str(prefill)]
+        process = subprocess.Popen(command,
                                    stdout=stream, stderr=subprocess.STDOUT, env=env)
         baseline = None
         deadline = time.monotonic() + 900
@@ -95,6 +101,11 @@ def capture(probe, backend, model, output, log, gpu_layers, flash_attention):
         allocation = re.search(r"CUDA0 model buffer size\s*=\s*([0-9.]+)\s*MiB", text)
         if (f"offloaded {gpu_layers}/" not in text or allocation is None or float(allocation[1]) <= 0):
             raise RuntimeError(f"Backend did not confirm {gpu_layers} GPU layers and allocation; see {log}.")
+    if cache_mib:
+        text = log.read_text(encoding="utf-8", errors="replace")
+        allocation = re.search(r"CUDA0\s+MoE cache size\s*=\s*([0-9.]+)\s*MiB", text)
+        if allocation is None or not 0 < float(allocation[1]) <= cache_mib:
+            raise RuntimeError(f"Backend did not confirm the requested expert cache; see {log}.")
 
 
 def main():
@@ -104,18 +115,34 @@ def main():
     parser.add_argument("--reference-gpu-layers", type=int, default=0)
     parser.add_argument("--candidate-gpu-layers", type=int, default=0)
     parser.add_argument("--flash-attention", choices=("auto", "off"), default="auto")
+    parser.add_argument("--cpu-experts", action="store_true")
+    parser.add_argument("--reference-cache-mib", type=int, default=0)
+    parser.add_argument("--candidate-cache-mib", type=int, default=0)
+    parser.add_argument("--prompt", type=Path)
+    parser.add_argument("--tokens", type=int, default=16)
+    parser.add_argument("--prefill", type=int, default=1)
     args = parser.parse_args()
     if not all(0 <= value <= 256 for value in (args.reference_gpu_layers, args.candidate_gpu_layers)):
         parser.error("GPU layers must be between 0 and 256.")
+    if (not all(0 <= value <= 65536 for value in (args.reference_cache_mib, args.candidate_cache_mib)) or
+            ((args.reference_cache_mib or args.candidate_cache_mib) and not args.cpu_experts)):
+        parser.error("Expert cache must be 0-65536 MiB and requires --cpu-experts.")
+    if not 16 <= args.tokens <= 512 or not 1 <= args.prefill <= min(128, args.tokens - 1):
+        parser.error("Tokens must be 16-512; prefill must be 1-128 and smaller than tokens.")
+    if args.prompt is None and (args.tokens != 16 or args.prefill != 1):
+        parser.error("Custom token and prefill counts require --prompt.")
     if args.output.exists():
         parser.error("Output directory already exists.")
     args.output.mkdir(parents=True, mode=0o700)
     report_path = args.output / "comparison.json"
-    report = {"status": "running", "model": str(args.model), "positions": 16,
+    report = {"status": "running", "model": str(args.model), "positions": args.tokens,
               "settings": {"reference_gpu_layers": args.reference_gpu_layers,
                            "candidate_gpu_layers": args.candidate_gpu_layers,
                            "context": 2048, "kv": "f16", "threads": 8, "batch_threads": 16,
-                           "flash_attention": args.flash_attention},
+                           "flash_attention": args.flash_attention, "cpu_experts": args.cpu_experts,
+                           "reference_cache_mib": args.reference_cache_mib,
+                           "candidate_cache_mib": args.candidate_cache_mib,
+                           "prefill": args.prefill, "prompt": str(args.prompt) if args.prompt else None},
               "threshold": {"max_absolute": 0.01, "relative_l2": 0.001, "top_token_equal": True},
               "scope": "One teacher-forced prompt and fixed placements; not general quality qualification."}
     save(report_path, report)
@@ -125,7 +152,8 @@ def main():
             capture(probe.resolve(strict=True), backend.resolve(strict=True), args.model.resolve(strict=True),
                     args.output / f"{label}.bin", args.output / f"{label}.log",
                     args.candidate_gpu_layers if label == "candidate" else args.reference_gpu_layers,
-                    args.flash_attention)
+                    args.flash_attention, args.candidate_cache_mib if label == "candidate" else args.reference_cache_mib,
+                    args.cpu_experts, args.prompt, args.tokens, args.prefill)
             print(f"{label} capture completed", flush=True)
         rows = compare(read_capture(args.output / "reference.bin"), read_capture(args.output / "candidate.bin"))
         report["rows"] = rows
