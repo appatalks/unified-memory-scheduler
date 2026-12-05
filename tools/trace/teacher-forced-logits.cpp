@@ -27,9 +27,45 @@ struct CloseFile {
     void operator()(FILE * file) const noexcept { std::fclose(file); }
 };
 
+struct TensorTrace {
+    std::unique_ptr<FILE, CloseFile> file;
+    int position = 0;
+    bool failed = false;
+
+    static bool evaluate(ggml_tensor * tensor, bool ask, void * user) {
+        auto & trace = *static_cast<TensorTrace *>(user);
+        const size_t length = std::strlen(tensor->name);
+        const bool selected = trace.position == 0 && tensor->type == GGML_TYPE_F32 &&
+            length >= 2 && std::strcmp(tensor->name + length - 2, "-0") == 0 &&
+            ggml_nelements(tensor) <= 1000000;
+        if (ask || !selected) return selected;
+        std::vector<uint8_t> raw(ggml_nbytes(tensor));
+        ggml_backend_tensor_get(tensor, raw.data(), 0, raw.size());
+        std::vector<float> dense(ggml_nelements(tensor));
+        for (size_t index = 0; index < dense.size(); ++index) {
+            size_t remaining = index, offset = 0;
+            for (int dimension = 0; dimension < 4; ++dimension) {
+                offset += (remaining % tensor->ne[dimension]) * tensor->nb[dimension];
+                remaining /= tensor->ne[dimension];
+            }
+            std::memcpy(&dense[index], raw.data() + offset, sizeof(float));
+        }
+        const uint32_t size = static_cast<uint32_t>(length);
+        if (std::fwrite(&size, sizeof(size), 1, trace.file.get()) != 1 ||
+            std::fwrite(tensor->name, 1, length, trace.file.get()) != length ||
+            std::fwrite(tensor->ne, sizeof(int64_t), 4, trace.file.get()) != 4 ||
+            std::fwrite(dense.data(), sizeof(float), dense.size(), trace.file.get()) != dense.size()) {
+            std::fprintf(stderr, "Tensor trace write failed.\n");
+            trace.failed = true;
+            return false;
+        }
+        return true;
+    }
+};
+
 int main(int argc, char ** argv) {
-    if (argc != 6 && argc != 8 && argc != 11 && argc != 12) {
-        std::fprintf(stderr, "Usage: %s MODEL BACKEND_DIRECTORY OUTPUT GPU_LAYERS auto|off [CACHE_MIB CPU_EXPERTS [PROMPT_FILE TOKEN_COUNT PREFILL [token-ids]]]\n", argv[0]);
+    if (argc != 6 && argc != 8 && argc != 11 && argc != 12 && argc != 13) {
+        std::fprintf(stderr, "Usage: %s MODEL BACKEND_DIRECTORY OUTPUT GPU_LAYERS auto|off [CACHE_MIB CPU_EXPERTS [PROMPT_FILE TOKEN_COUNT PREFILL [text|token-ids [f16|f32]]]]\n", argv[0]);
         return 2;
     }
     try {
@@ -77,14 +113,23 @@ int main(int argc, char ** argv) {
         params.n_seq_max = 1;
         params.n_threads = 8;
         params.n_threads_batch = 16;
-        params.type_k = GGML_TYPE_F16;
-        params.type_v = GGML_TYPE_F16;
+        const bool f32_kv = argc == 13 && std::strcmp(argv[12], "f32") == 0;
+        require(argc != 13 || f32_kv || std::strcmp(argv[12], "f16") == 0, "invalid KV precision");
+        params.type_k = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
+        params.type_v = f32_kv ? GGML_TYPE_F32 : GGML_TYPE_F16;
         params.flash_attn_type = std::strcmp(argv[5], "off") == 0 ?
             LLAMA_FLASH_ATTN_TYPE_DISABLED : LLAMA_FLASH_ATTN_TYPE_AUTO;
         params.offload_kqv = gpu_layers > 0;
         params.op_offload = gpu_layers > 0;
         params.kv_unified = false;
         params.moe_cache_size = static_cast<size_t>(cache_mib) * 1024 * 1024;
+        TensorTrace trace;
+        if (const char * path = std::getenv("SYNAPSE_RESEARCH_TRACE")) {
+            trace.file.reset(std::fopen(path, "wbx"));
+            require(trace.file != nullptr, "cannot create tensor trace");
+            params.cb_eval = TensorTrace::evaluate;
+            params.cb_eval_user_data = &trace;
+        }
         std::unique_ptr<llama_context, decltype(&llama_free)> context(llama_init_from_model(model.get(), params), llama_free);
         require(context != nullptr && llama_n_ctx_seq(context.get()) == 2048, "context initialization failed");
         const auto * vocabulary = llama_model_get_vocab(model.get());
@@ -107,8 +152,9 @@ int main(int argc, char ** argv) {
             prefill = static_cast<int>(requested_prefill);
         }
         std::vector<llama_token> tokens;
-        if (argc == 12) {
-            require(std::strcmp(argv[11], "token-ids") == 0, "invalid explicit token mode");
+        require(argc < 12 || std::strcmp(argv[11], "token-ids") == 0 || std::strcmp(argv[11], "text") == 0,
+                "invalid explicit token mode");
+        if (argc >= 12 && std::strcmp(argv[11], "token-ids") == 0) {
             std::istringstream input(prompt);
             int64_t token;
             while (input >> token) {
@@ -132,6 +178,7 @@ int main(int argc, char ** argv) {
                 "cannot write logits header");
         Batch batch;
         for (int position = 0; position < count;) {
+            trace.position = position;
             const int size = position == 0 ? prefill : 1;
             batch.value.n_tokens = size;
             for (int index = 0; index < size; ++index) {
@@ -142,6 +189,7 @@ int main(int argc, char ** argv) {
                 batch.value.logits[index] = 1;
             }
             require(llama_decode(context.get(), batch.value) == 0, "decode failed");
+            require(!trace.failed, "tensor trace failed");
             for (int row = 0; row < size; ++row) {
                 const float * logits = llama_get_logits_ith(context.get(), row);
                 require(logits != nullptr, "missing logits");
@@ -153,6 +201,7 @@ int main(int argc, char ** argv) {
             position += size;
         }
         require(std::fflush(output.get()) == 0, "cannot flush logits");
+        require(!trace.file || std::fflush(trace.file.get()) == 0, "cannot flush tensor trace");
         std::printf("Captured %d positions and %d vocabulary logits with %ld GPU layers.\n",
                     count, vocab_size, gpu_layers);
         context.reset();

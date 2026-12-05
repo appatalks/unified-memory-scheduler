@@ -61,19 +61,36 @@ def verify_activation(text, gpu_layers, cache_mib):
 
 
 def capture(probe, backend, model, output, log, gpu_layers, flash_attention, cache_mib=0, cpu_experts=False,
-            prompt=None, tokens=16, prefill=1, token_ids=False):
+            prompt=None, tokens=16, prefill=1, token_ids=False, kv_type="f16", bf16_f32=False, reference_f32=False,
+            cuda_reference_f32=False):
+    if kv_type not in ("f16", "f32") or (kv_type != "f16" and prompt is None):
+        raise ValueError("A supported KV precision and explicit prompt are required for an F32 KV control.")
+    if bf16_f32 and (gpu_layers or cache_mib):
+        raise ValueError("The research BF16/F32 precision component is CPU-only.")
+    if cuda_reference_f32:
+        if not gpu_layers:
+            raise ValueError("The research CUDA precision component requires GPU placement.")
+        reference_f32 = True
     with tempfile.TemporaryDirectory(prefix="synapse-logits-") as directory, log.open("x") as stream:
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("LLAMA_", "GGML_", "VRAMBRIDGE_", "STRATA_", "LD_"))}
         env.update({"HOME": directory, "XDG_CONFIG_HOME": directory, "XDG_CACHE_HOME": directory,
                     "CUDA_VISIBLE_DEVICES": "0" if gpu_layers else ""})
+        if bf16_f32:
+            env["GGML_CPU_BF16_F32"] = "1"
+        if reference_f32:
+            env["GGML_CPU_REFERENCE_F32"] = "1"
+        if cuda_reference_f32:
+            env["GGML_CUDA_REFERENCE_F32"] = "1"
         command = [str(probe), str(model), str(backend), str(output), str(gpu_layers), flash_attention]
         if cache_mib or cpu_experts or prompt is not None:
             command += [str(cache_mib), "1" if cpu_experts else "0"]
         if prompt is not None:
             command += [str(prompt), str(tokens), str(prefill)]
-            if token_ids:
-                command.append("token-ids")
+            if token_ids or kv_type != "f16":
+                command.append("token-ids" if token_ids else "text")
+            if kv_type != "f16":
+                command.append(kv_type)
         process = subprocess.Popen(command,
                                    stdout=stream, stderr=subprocess.STDOUT, env=env)
         baseline = None
@@ -111,7 +128,21 @@ def capture(probe, backend, model, output, log, gpu_layers, flash_attention, cac
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-    verify_activation(log.read_text(encoding="utf-8", errors="replace"), gpu_layers, cache_mib)
+    text = log.read_text(encoding="utf-8", errors="replace")
+    verify_activation(text, gpu_layers, cache_mib)
+    if (bf16_f32 or reference_f32) and "SYNAPSE_RESEARCH_F32_CPU_BUFFERS: packed accelerators disabled" not in text:
+        raise RuntimeError("The backend did not confirm bypassing packed CPU precision kernels.")
+    if bf16_f32 and ("SYNAPSE_RESEARCH_BF16_F32: original BF16 weights, F32 matrix inputs" not in text or
+                     "SYNAPSE_RESEARCH_BF16_F32_DOT: executed with original BF16 coefficients" not in text):
+        raise RuntimeError("The backend did not confirm the requested BF16/F32 precision component.")
+    if reference_f32:
+        if "SYNAPSE_RESEARCH_REFERENCE_F32: original stored coefficients, F32 matrix inputs" not in text:
+            raise RuntimeError("The backend did not confirm the requested F32 coefficient-reference mode.")
+        if not gpu_layers and not cache_mib and not (
+                "SYNAPSE_RESEARCH_REFERENCE_F32_DOT:" in text or "SYNAPSE_RESEARCH_BF16_F32_DOT:" in text):
+            raise RuntimeError("The coefficient-reference dot product did not execute.")
+    if cuda_reference_f32 and "SYNAPSE_RESEARCH_CUDA_REFERENCE_F32_EXECUTED:" not in text:
+        raise RuntimeError("The coefficient-preserving CUDA precision path did not execute.")
 
 
 def main():
@@ -128,6 +159,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=16)
     parser.add_argument("--prefill", type=int, default=1)
     parser.add_argument("--token-ids", action="store_true")
+    parser.add_argument("--kv-type", choices=("f16", "f32"), default="f16")
     args = parser.parse_args()
     if not all(0 <= value <= 256 for value in (args.reference_gpu_layers, args.candidate_gpu_layers)):
         parser.error("GPU layers must be between 0 and 256.")
@@ -136,7 +168,7 @@ def main():
         parser.error("Expert cache must be 0-65536 MiB and requires --cpu-experts.")
     if not 16 <= args.tokens <= 512 or not 1 <= args.prefill <= min(128, args.tokens - 1):
         parser.error("Tokens must be 16-512; prefill must be 1-128 and smaller than tokens.")
-    if args.prompt is None and (args.tokens != 16 or args.prefill != 1 or args.token_ids):
+    if args.prompt is None and (args.tokens != 16 or args.prefill != 1 or args.token_ids or args.kv_type != "f16"):
         parser.error("Custom token and prefill counts require --prompt.")
     if args.output.exists():
         parser.error("Output directory already exists.")
@@ -145,7 +177,7 @@ def main():
     report = {"status": "running", "model": str(args.model), "positions": args.tokens,
               "settings": {"reference_gpu_layers": args.reference_gpu_layers,
                            "candidate_gpu_layers": args.candidate_gpu_layers,
-                           "context": 2048, "kv": "f16", "threads": 8, "batch_threads": 16,
+                           "context": 2048, "kv": args.kv_type, "threads": 8, "batch_threads": 16,
                            "flash_attention": args.flash_attention, "cpu_experts": args.cpu_experts,
                            "reference_cache_mib": args.reference_cache_mib,
                            "candidate_cache_mib": args.candidate_cache_mib,
@@ -161,7 +193,7 @@ def main():
                     args.output / f"{label}.bin", args.output / f"{label}.log",
                     args.candidate_gpu_layers if label == "candidate" else args.reference_gpu_layers,
                     args.flash_attention, args.candidate_cache_mib if label == "candidate" else args.reference_cache_mib,
-                    args.cpu_experts, args.prompt, args.tokens, args.prefill, args.token_ids)
+                    args.cpu_experts, args.prompt, args.tokens, args.prefill, args.token_ids, args.kv_type)
             print(f"{label} capture completed", flush=True)
         rows = compare(read_capture(args.output / "reference.bin"), read_capture(args.output / "candidate.bin"))
         report["rows"] = rows
